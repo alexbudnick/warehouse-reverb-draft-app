@@ -245,6 +245,12 @@ function formatDescriptionForReverb(description) {
     .split(/\n{2,}/)
     .map((paragraph) => paragraph.trim().replace(/\n/g, "<br>"))
     .filter(Boolean)
+    .map((paragraph, index) => {
+      if (index === 0 && paragraph.startsWith("This unit was made in Japan for the Japanese market and designed to be used with 100 volt power.")) {
+        return `<strong>${paragraph}</strong>`;
+      }
+      return paragraph;
+    })
     .join("<br><br>");
 }
 
