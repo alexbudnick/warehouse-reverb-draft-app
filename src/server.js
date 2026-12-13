@@ -490,7 +490,7 @@ app.get("/", (req, res) => {
   res.json({
     ok: true,
     app: "warehouse-reverb-draft-app",
-    version: "2.4.1-inventory-cost-fix",
+    version: "2.4.2-single-draft-update",
     dryRun: DRY_RUN
   });
 });
@@ -668,6 +668,97 @@ app.get("/jobs/warehouse-reverb/inspect-skus", requireSecret, async(req,res)=>{
     if (!skus.length || skus.length > 25) return res.status(400).json({ok:false,error:"Provide 1 to 25 exact SKUs"});
     res.json(await inspectExactReverbSkus(skus));
   } catch(error) { res.status(500).json({ok:false,error:error.message}); }
+});
+
+
+app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) => {
+  try {
+    if (!process.env.SYNC_TRIGGER_SECRET) return res.status(503).json({ok:false,error:"Update authorization is not configured"});
+    const sku = String(req.body?.sku || "").trim();
+    const recordId = String(req.body?.recordId || "");
+    const listingId = String(req.body?.listingId || "");
+    if (!sku || !/^rec[A-Za-z0-9]{14}$/.test(recordId) || !/^\d+$/.test(listingId)) {
+      return res.status(400).json({ok:false,error:"Exact SKU, Airtable record ID and Reverb listing ID are required"});
+    }
+    const source = await airtable(process.env.AIRTABLE_TABLE_NAME).find(recordId);
+    const field = (envName, fallback) => source.fields[process.env[envName] || fallback];
+    if (field("AIRTABLE_SKU_FIELD", "SKU") !== sku ||
+        String(field("AIRTABLE_REVERB_LISTING_ID_FIELD", "Reverb Listing ID")) !== listingId ||
+        field("AIRTABLE_LISTING_DESTINATION_FIELD", "Listing Destination") !==
+          (process.env.LISTING_DESTINATION_WAREHOUSE_REVERB || "Warehouse Reverb") ||
+        !field("AIRTABLE_READY_FOR_DRAFT_FIELD", "Ready for Draft Push")) {
+      return res.status(409).json({ok:false,error:"Airtable record does not match the requested warehouse draft"});
+    }
+
+    const existing = await findExistingReverbSku(sku);
+    if (String(existing.id) !== listingId || (existing.state?.slug || existing.state) !== "draft") {
+      return res.status(409).json({ok:false,error:"Only the exact existing Warehouse Reverb draft can be updated"});
+    }
+    const attachments = field("AIRTABLE_TECH_PHOTOS_FIELD", "Tech Photos");
+    const shootPhotos = (Array.isArray(attachments) ? attachments : []).filter(
+      attachment => attachment.url && /^_DSC\d{4}--[a-f0-9]{24}\.jpg$/i.test(attachment.filename || "")
+    );
+    const record = {
+      sku, recordId,
+      generatedListingTitle: field("AIRTABLE_TITLE_FIELD", "Generated Listing Title"),
+      listingDescriptionDraft: field("AIRTABLE_DESCRIPTION_FIELD", "Final Listing Description"),
+      price: field("AIRTABLE_PRICE_FIELD", "Price"),
+      cost: field("AIRTABLE_COST_FIELD", "Cost"),
+      qtyOnHand: field("AIRTABLE_QTY_ON_HAND_FIELD", "Qty On Hand"),
+      productType: field("AIRTABLE_PRODUCT_CATEGORY_FIELD", "Product Type"),
+      conditionRanking: field("AIRTABLE_CONDITION_RANKING_FIELD", "Condition Ranking"),
+      shippingProfile: field("AIRTABLE_SHIPPING_PROFILE_FIELD", "Shipping Profile"),
+      make: field("AIRTABLE_MAKE_FIELD", "Make"),
+      model: field("AIRTABLE_MODEL_FIELD", "Model"),
+      year: field("AIRTABLE_YEAR_FIELD", "Year"),
+      color: field("AIRTABLE_FINISH_FIELD", "Color"),
+      photoAttachments: shootPhotos
+    };
+    if (!record.make || !record.model || !record.generatedListingTitle || !record.listingDescriptionDraft ||
+        !(Number(record.price) > 0) || !(Number(record.qtyOnHand) > 0) || !record.conditionRanking ||
+        !record.shippingProfile || !record.productType || !shootPhotos.length || shootPhotos.length > 25) {
+      return res.status(409).json({ok:false,error:"The draft is missing required listing data or has an invalid photo count"});
+    }
+
+    const apiPath = "/listings/" + listingId;
+    const before = await reverbRequest(apiPath);
+    const current = before.listing || before;
+    if (String(current.id) !== listingId || current.sku !== sku ||
+        (current.state?.slug || current.state) !== "draft") {
+      return res.status(409).json({ok:false,error:"Draft identity changed"});
+    }
+    if (!Array.isArray(current.photos) || current.photos.length !== 0) {
+      return res.status(409).json({ok:false,error:"Existing draft has photos or an unavailable photo inventory; review before updating"});
+    }
+
+    const payload = await buildDraftPayload(req, record);
+    if (!payload.shipping_profile_id) return res.status(409).json({ok:false,error:"Shipping profile could not be resolved"});
+    if (DRY_RUN) {
+      return res.json({ok:true,dryRun:true,sku,listingId,photoCount:payload.photos.length});
+    }
+    await reverbRequest(apiPath, {method:"PUT", body:JSON.stringify(payload)});
+    let verified;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const fetched = await reverbRequest(apiPath);
+      verified = fetched.listing || fetched;
+      if ((verified.photos || []).length === payload.photos.length) break;
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+    const state = verified.state?.slug || verified.state;
+    const photoCount = Array.isArray(verified.photos) ? verified.photos.length : null;
+    const ok = String(verified.id) === listingId && verified.sku === sku && state === "draft" &&
+      verified.title === payload.title && Number(verified.price?.amount) === payload.price.amount &&
+      photoCount === payload.photos.length;
+    return res.status(ok ? 200 : 502).json({
+      ok, sku, listingId, title:verified.title, state, photoCount,
+      expectedPhotos:payload.photos.length, price:verified.price?.amount,
+      reverbUrl:resultInfo(verified).reverbUrl,
+      ...(ok ? {} : {error:"Reverb readback did not yet match the requested draft; inspect before retrying"})
+    });
+  } catch (error) {
+    console.error("Single draft update failed", {status:error.status || null,message:error.message});
+    return res.status(502).json({ok:false,error:error.message});
+  }
 });
 
 app.listen(PORT, () => console.log(`Warehouse Reverb Draft App listening on port ${PORT}`));
