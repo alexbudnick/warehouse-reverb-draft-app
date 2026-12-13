@@ -490,7 +490,7 @@ app.get("/", (req, res) => {
   res.json({
     ok: true,
     app: "warehouse-reverb-draft-app",
-    version: "2.4.2-single-draft-update",
+    version: "2.4.3-draft-photo-replace",
     dryRun: DRY_RUN
   });
 });
@@ -727,8 +727,31 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
         (current.state?.slug || current.state) !== "draft") {
       return res.status(409).json({ok:false,error:"Draft identity changed"});
     }
-    if (!Array.isArray(current.photos) || current.photos.length !== 0) {
-      return res.status(409).json({ok:false,error:"Existing draft has photos or an unavailable photo inventory; review before updating"});
+    if (!Array.isArray(current.photos)) {
+      return res.status(409).json({ok:false,error:"Existing draft photo inventory is unavailable"});
+    }
+    const oldCount = current.photos.length;
+    if (oldCount && req.body?.replaceExistingPhotoCount !== oldCount) {
+      return res.status(409).json({ok:false,error:"Existing draft photos require an exact replacement count",photoCount:oldCount});
+    }
+    if (oldCount + shootPhotos.length > 25) {
+      return res.status(409).json({ok:false,error:"Cannot safely stage the complete replacement photo set within the Reverb limit"});
+    }
+
+    const readImageIds = async () => {
+      const response = await reverbRequest(apiPath + "/images/");
+      const images = Array.isArray(response) ? response :
+        (response.images || response.photos || response._embedded?.images || response._embedded?.photos);
+      if (!Array.isArray(images)) throw new Error("Reverb image inventory is unavailable");
+      const ids = images.map(image => String(image.id || ""));
+      if (ids.some(id => !/^\d+$/.test(id)) || new Set(ids).size !== ids.length) {
+        throw new Error("Reverb image IDs are incomplete or duplicated");
+      }
+      return ids;
+    };
+    const oldIds = oldCount ? await readImageIds() : [];
+    if (oldIds.length !== oldCount) {
+      return res.status(409).json({ok:false,error:"Existing image ID count does not match the draft"});
     }
 
     const payload = await buildDraftPayload(req, record);
@@ -741,8 +764,35 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
     for (let attempt = 0; attempt < 8; attempt++) {
       const fetched = await reverbRequest(apiPath);
       verified = fetched.listing || fetched;
-      if ((verified.photos || []).length === payload.photos.length) break;
+      const observedPhotoCount = (verified.photos || []).length;
+      if (!oldCount && observedPhotoCount === payload.photos.length) break;
+      if (oldCount && observedPhotoCount >= payload.photos.length) {
+        const imageIds = await readImageIds();
+        if (imageIds.filter(id => !oldIds.includes(id)).length === payload.photos.length) break;
+      }
       await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+    if (oldCount) {
+      // Only remove the original image IDs once all new photos and draft metadata are verified.
+      if (String(verified.id) !== listingId || verified.sku !== sku ||
+          (verified.state?.slug || verified.state) !== "draft" ||
+          verified.title !== payload.title || Number(verified.price?.amount) !== payload.price.amount) {
+        return res.status(502).json({ok:false,error:"Draft metadata did not verify; original photos retained"});
+      }
+      const currentIds = await readImageIds();
+      const newIds = currentIds.filter(id => !oldIds.includes(id));
+      if (newIds.length !== payload.photos.length) {
+        return res.status(502).json({ok:false,error:"Could not verify the full replacement set; original photos retained",newPhotoCount:newIds.length});
+      }
+      for (const id of oldIds.filter(id => currentIds.includes(id))) {
+        await reverbRequest(apiPath + "/images/" + id, {method:"DELETE"});
+      }
+      const afterIds = await readImageIds();
+      if (afterIds.length !== newIds.length || afterIds.some((id, index) => id !== newIds[index])) {
+        return res.status(502).json({ok:false,error:"The replacement image IDs did not verify; inspect the draft"});
+      }
+      const fetched = await reverbRequest(apiPath);
+      verified = fetched.listing || fetched;
     }
     const state = verified.state?.slug || verified.state;
     const photoCount = Array.isArray(verified.photos) ? verified.photos.length : null;
