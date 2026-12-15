@@ -490,7 +490,7 @@ app.get("/", (req, res) => {
   res.json({
     ok: true,
     app: "warehouse-reverb-draft-app",
-    version: "2.4.4-include-tech-photos",
+    version: "2.4.5-verified-tech-photo-order",
     dryRun: DRY_RUN
   });
 });
@@ -759,14 +759,14 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
     if (appendOnly && req.body?.expectedExistingPhotoCount !== oldCount) {
       return res.status(409).json({ok:false,error:"Existing draft photo count changed",photoCount:oldCount});
     }
-    if (!appendOnly && oldCount && req.body?.replaceExistingPhotoCount !== oldCount) {
+    if (!appendOnly && !req.body?.reorderPhotos && oldCount && req.body?.replaceExistingPhotoCount !== oldCount) {
       return res.status(409).json({ok:false,error:"Existing draft photos require an exact replacement count",photoCount:oldCount});
     }
-    if (oldCount + selectedPhotos.length > 25) {
+    if (!req.body?.reorderPhotos && oldCount + selectedPhotos.length > 25) {
       return res.status(409).json({ok:false,error:"Cannot safely stage the complete replacement photo set within the Reverb limit"});
     }
 
-    const readImageIds = async () => {
+    const readImages = async () => {
       const response = await reverbRequest(apiPath + "/images/");
       const images = Array.isArray(response) ? response :
         (response.images || response.photos || response._embedded?.images || response._embedded?.photos);
@@ -775,8 +775,38 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
       if (ids.some(id => !/^\d+$/.test(id)) || new Set(ids).size !== ids.length) {
         throw new Error("Reverb image IDs are incomplete or duplicated");
       }
-      return ids;
+      return images;
     };
+    const readImageIds = async () => (await readImages()).map(image => String(image.id));
+    const orderPhotoSet = async (desiredPhotos) => {
+      const beforeImages = await readImages();
+      const nameFromImage = image => decodeURIComponent(new URL(image.original_url).pathname.split("/").pop());
+      const imageByName = new Map(beforeImages.map(image => [nameFromImage(image), image]));
+      const desired = desiredPhotos.map(photo => imageByName.get(photo.filename));
+      if (desired.length !== beforeImages.length || imageByName.size !== beforeImages.length || desired.some(image => !image)) {
+        throw new Error("Photo filenames do not match the exact approved set; cannot reorder");
+      }
+      const desiredIds = desired.map(image => String(image.id));
+      const orderMatches = images => images.length === desiredIds.length &&
+        images.every((image,index) => String(image.id) === desiredIds[index]) &&
+        new Set(images.map(image => image.position)).size === images.length;
+      if (!orderMatches(beforeImages) && !DRY_RUN) {
+        await reverbRequest(apiPath, { method:"PUT", body:JSON.stringify({
+          photos:desired.map(image => image.original_url),
+          photo_upload_method:"override_position"
+        })});
+      }
+      const afterImages = await readImages();
+      return {ordered:orderMatches(afterImages), photoCount:afterImages.length,
+        filenames:afterImages.map(nameFromImage)};
+    };
+    if (req.body?.reorderPhotos === true) {
+      if (appendOnly || req.body?.expectedExistingPhotoCount !== oldCount) {
+        return res.status(409).json({ok:false,error:"Photo reorder requires exact current count"});
+      }
+      const result = await orderPhotoSet(allPhotos);
+      return res.status(result.ordered ? 200 : 502).json({ok:result.ordered,sku,listingId,state:"draft",...result});
+    }
     const oldIds = oldCount ? await readImageIds() : [];
     if (oldIds.length !== oldCount) {
       return res.status(409).json({ok:false,error:"Existing image ID count does not match the draft"});
@@ -796,10 +826,12 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
         await new Promise(resolve => setTimeout(resolve, 1500));
       }
       const state = saved.state?.slug || saved.state;
-      const ok = ids.length === oldCount + urls.length &&
-        oldIds.every((id,index) => ids[index] === id) &&
+      const allOriginalsPreserved = oldIds.every(id => ids.includes(id));
+      const countVerified = ids.length === oldCount + urls.length && allOriginalsPreserved &&
         String(saved.id) === listingId && saved.sku === sku && state === "draft" &&
         saved.photos?.length === ids.length;
+      const orderResult = countVerified ? await orderPhotoSet(allPhotos) : {ordered:false};
+      const ok = countVerified && orderResult.ordered;
       return res.status(ok ? 200 : 502).json({
         ok, sku, listingId, state, photoCount: saved.photos?.length,
         expectedPhotos:oldCount+urls.length, appendedPhotos:urls.length,
