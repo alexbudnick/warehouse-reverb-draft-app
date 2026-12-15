@@ -490,7 +490,7 @@ app.get("/", (req, res) => {
   res.json({
     ok: true,
     app: "warehouse-reverb-draft-app",
-    version: "2.4.5-verified-tech-photo-order",
+    version: "2.4.6-tech-photo-rebuild",
     dryRun: DRY_RUN
   });
 });
@@ -748,7 +748,7 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
     if (!Array.isArray(current.photos)) {
       return res.status(409).json({ok:false,error:"Existing draft photo inventory is unavailable"});
     }
-    const oldCount = current.photos.length;
+    let oldCount = current.photos.length;
     if (req.body?.inspectPhotoOrder === true) {
       const response = await reverbRequest(apiPath + "/images/");
       const images = Array.isArray(response) ? response :
@@ -762,7 +762,11 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
     if (!appendOnly && !req.body?.reorderPhotos && oldCount && req.body?.replaceExistingPhotoCount !== oldCount) {
       return res.status(409).json({ok:false,error:"Existing draft photos require an exact replacement count",photoCount:oldCount});
     }
-    if (!req.body?.reorderPhotos && oldCount + selectedPhotos.length > 25) {
+    const rebuild = req.body?.rebuildFullPhotoSet === true;
+    if (rebuild && (appendOnly || req.body.reorderPhotos || req.body.replaceExistingPhotoCount !== oldCount)) {
+      return res.status(400).json({ok:false,error:"Full photo rebuild requires the exact existing count"});
+    }
+    if (!rebuild && !req.body?.reorderPhotos && oldCount + selectedPhotos.length > 25) {
       return res.status(409).json({ok:false,error:"Cannot safely stage the complete replacement photo set within the Reverb limit"});
     }
 
@@ -807,9 +811,43 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
       const result = await orderPhotoSet(allPhotos);
       return res.status(result.ordered ? 200 : 502).json({ok:result.ordered,sku,listingId,state:"draft",...result});
     }
-    const oldIds = oldCount ? await readImageIds() : [];
+    let oldIds = oldCount ? await readImageIds() : [];
     if (oldIds.length !== oldCount) {
       return res.status(409).json({ok:false,error:"Existing image ID count does not match the draft"});
+    }
+
+    // Make room only by removing redundant technician images from a complete matching draft.
+    // Every removed image is still in Airtable and included in the replacement payload.
+    if (rebuild && oldCount + selectedPhotos.length > 25) {
+      const images = await readImages();
+      const fileName = image => decodeURIComponent(new URL(image.original_url).pathname.split("/").pop());
+      const expectedNames = new Set(selectedPhotos.map(photo => photo.filename));
+      const existingNames = images.map(fileName);
+      if (images.length !== expectedNames.size || new Set(existingNames).size !== expectedNames.size ||
+          existingNames.some(name => !expectedNames.has(name))) {
+        return res.status(409).json({ok:false,error:"Full rebuild requires an exact match to the entire current set"});
+      }
+      const techNames = new Set(includedTechPhotos.map(photo => photo.filename));
+      const required = oldCount + selectedPhotos.length - 25;
+      const remove = images.filter(image => techNames.has(fileName(image))).slice(0,required);
+      if (remove.length !== required) {
+        return res.status(409).json({ok:false,error:"Not enough technician photos to safely stage the replacement"});
+      }
+      // Prepare all files before removing any redundant drafts.
+      const prepared = await buildDraftPayload(req, record);
+      if (prepared.photos.length !== selectedPhotos.length || !prepared.shipping_profile_id) {
+        throw new Error("Replacement payload could not be prepared");
+      }
+      if (DRY_RUN) return res.json({ok:true,dryRun:true,sku,listingId,photoCount:prepared.photos.length});
+      for (const image of remove) await reverbRequest(apiPath + "/images/" + image.id, {method:"DELETE"});
+      const remaining = await readImageIds();
+      const expectedRemaining = oldIds.filter(id => !remove.some(image => String(image.id) === id));
+      if (remaining.length !== expectedRemaining.length || expectedRemaining.some(id => !remaining.includes(id))) {
+        throw new Error("Draft image inventory changed during rebuild; inspect before retrying");
+      }
+      oldIds = remaining;
+      oldCount = remaining.length;
+      record.preparedPayload = prepared;
     }
 
     if (appendOnly) {
@@ -840,7 +878,7 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
       });
     }
 
-    const payload = await buildDraftPayload(req, record);
+    const payload = record.preparedPayload || await buildDraftPayload(req, record);
     if (!payload.shipping_profile_id) return res.status(409).json({ok:false,error:"Shipping profile could not be resolved"});
     if (DRY_RUN) {
       return res.json({ok:true,dryRun:true,sku,listingId,photoCount:payload.photos.length});
