@@ -700,7 +700,15 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
       attachment => /^_DSC\d{4}--[a-f0-9]{24}\.jpg$/i.test(attachment.filename || "")
     );
     const techPhotos = availablePhotos.filter(attachment => !shootPhotos.includes(attachment));
-    const allPhotos = [...shootPhotos, ...techPhotos];
+    const includedTechIds = req.body?.includeTechPhotoIds;
+    if (includedTechIds !== undefined && (!Array.isArray(includedTechIds) ||
+        new Set(includedTechIds).size !== includedTechIds.length ||
+        includedTechIds.some(id => !techPhotos.some(photo => photo.id === id)))) {
+      return res.status(400).json({ok:false,error:"Invalid technician photo selection"});
+    }
+    const includedTechPhotos = includedTechIds === undefined ? techPhotos :
+      techPhotos.filter(photo => includedTechIds.includes(photo.id));
+    const allPhotos = [...shootPhotos, ...includedTechPhotos];
     const appendIds = req.body?.appendTechPhotoIds;
     const appendOnly = Array.isArray(appendIds);
     const selectedPhotos = appendOnly ? techPhotos.filter(photo => appendIds.includes(photo.id)) : allPhotos;
