@@ -447,7 +447,7 @@ async function buildDraftPayload(req, record) {
 }
 
 
-async function findExistingReverbSku(sku) {
+async function findExistingReverbSku(sku, allowMissing = false) {
   let apiPath = "/my/listings?sku=" + encodeURIComponent(sku) + "&state=all&per_page=50";
   const found = new Map(), visited = new Set();
   while (apiPath) {
@@ -463,6 +463,7 @@ async function findExistingReverbSku(sku) {
     if (url.origin !== "https://api.reverb.com" || url.pathname !== "/api/my/listings") throw new Error("Unsafe existing-SKU pagination");
     apiPath = url.pathname.slice(4) + url.search;
   }
+  if (allowMissing && found.size === 0) return null;
   if (found.size !== 1) throw new Error("Existing SKU could not be linked uniquely: " + sku + " (" + found.size + " matches)");
   return [...found.values()][0];
 }
@@ -490,7 +491,7 @@ app.get("/", (req, res) => {
   res.json({
     ok: true,
     app: "warehouse-reverb-draft-app",
-    version: "2.4.6-tech-photo-rebuild",
+    version: "2.4.7-single-draft-create",
     dryRun: DRY_RUN
   });
 });
@@ -677,21 +678,30 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
     const sku = String(req.body?.sku || "").trim();
     const recordId = String(req.body?.recordId || "");
     const listingId = String(req.body?.listingId || "");
-    if (!sku || !/^rec[A-Za-z0-9]{14}$/.test(recordId) || !/^\d+$/.test(listingId)) {
+    const create = req.body?.createDraft === true;
+    const draftDescriptions = {
+      gear: "Listing Description Draft - Gear",
+      neck: "Listing Description Draft - Necks",
+      pickup: "Listing Description Draft - Pickups",
+      guitar: "Listing Description Draft - Guitar"
+    };
+    const descriptionType = req.body?.descriptionType;
+    if (!sku || !/^rec[A-Za-z0-9]{14}$/.test(recordId) ||
+        (create ? (listingId || !Object.hasOwn(draftDescriptions, descriptionType)) : !/^\d+$/.test(listingId))) {
       return res.status(400).json({ok:false,error:"Exact SKU, Airtable record ID and Reverb listing ID are required"});
     }
     const source = await airtable(process.env.AIRTABLE_TABLE_NAME).find(recordId);
     const field = (envName, fallback) => source.fields[process.env[envName] || fallback];
-    if (field("AIRTABLE_SKU_FIELD", "SKU") !== sku ||
-        String(field("AIRTABLE_REVERB_LISTING_ID_FIELD", "Reverb Listing ID")) !== listingId ||
+    const linkedId = String(field("AIRTABLE_REVERB_LISTING_ID_FIELD", "Reverb Listing ID") || "");
+    if (field("AIRTABLE_SKU_FIELD", "SKU") !== sku || linkedId !== listingId ||
         field("AIRTABLE_LISTING_DESTINATION_FIELD", "Listing Destination") !==
           (process.env.LISTING_DESTINATION_WAREHOUSE_REVERB || "Warehouse Reverb") ||
-        !field("AIRTABLE_READY_FOR_DRAFT_FIELD", "Ready for Draft Push")) {
+        (!create && !field("AIRTABLE_READY_FOR_DRAFT_FIELD", "Ready for Draft Push"))) {
       return res.status(409).json({ok:false,error:"Airtable record does not match the requested warehouse draft"});
     }
 
-    const existing = await findExistingReverbSku(sku);
-    if (String(existing.id) !== listingId || (existing.state?.slug || existing.state) !== "draft") {
+    const existing = await findExistingReverbSku(sku, create);
+    if (!create && (String(existing.id) !== listingId || (existing.state?.slug || existing.state) !== "draft")) {
       return res.status(409).json({ok:false,error:"Only the exact existing Warehouse Reverb draft can be updated"});
     }
     const attachments = field("AIRTABLE_TECH_PHOTOS_FIELD", "Tech Photos");
@@ -719,7 +729,8 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
     const record = {
       sku, recordId,
       generatedListingTitle: field("AIRTABLE_TITLE_FIELD", "Generated Listing Title"),
-      listingDescriptionDraft: field("AIRTABLE_DESCRIPTION_FIELD", "Final Listing Description"),
+      listingDescriptionDraft: create ? source.fields[draftDescriptions[descriptionType]] :
+        field("AIRTABLE_DESCRIPTION_FIELD", "Final Listing Description"),
       price: field("AIRTABLE_PRICE_FIELD", "Price"),
       cost: field("AIRTABLE_COST_FIELD", "Cost"),
       qtyOnHand: field("AIRTABLE_QTY_ON_HAND_FIELD", "Qty On Hand"),
@@ -736,6 +747,36 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
         !(Number(record.price) > 0) || !(Number(record.qtyOnHand) > 0) || !record.conditionRanking ||
         !record.shippingProfile || !record.productType || !selectedPhotos.length || selectedPhotos.length > 25) {
       return res.status(409).json({ok:false,error:"The draft is missing required listing data or has an invalid photo count"});
+    }
+
+    if (create) {
+      if (existing && (existing.state?.slug || existing.state) !== "draft") {
+        return res.status(409).json({ok:false,error:"The SKU already exists on a non-draft Reverb listing"});
+      }
+      const payload = await buildDraftPayload(req, record);
+      if (!payload.shipping_profile_id) return res.status(409).json({ok:false,error:"Shipping profile could not be resolved"});
+      if (DRY_RUN) return res.json({ok:true,dryRun:true,sku,photoCount:payload.photos.length});
+      const created = existing || await reverbPost("/listings", payload);
+      const createdId = String(resultInfo(created).reverbListingId || "");
+      if (!/^\d+$/.test(createdId)) throw new Error("Reverb did not return the draft listing ID");
+      let saved;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const result = await reverbRequest("/listings/" + createdId);
+        saved = result.listing || result;
+        if (saved.photos?.length === payload.photos.length) break;
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+      const state = saved.state?.slug || saved.state;
+      const photoCount = saved.photos?.length;
+      const price = Number(saved.price?.amount);
+      const ok = String(saved.id) === createdId && saved.sku === sku && state === "draft" &&
+        price === payload.price.amount && saved.title === payload.title && photoCount === payload.photos.length &&
+        saved.condition?.uuid === payload.condition.uuid;
+      const reverbUrl = resultInfo(saved).reverbUrl;
+      if (ok) await updateReverbWriteback(recordId, createdId, reverbUrl);
+      return res.status(ok ? 200 : 502).json({ok,sku,listingId:createdId,state,price,photoCount,
+        condition:saved.condition?.display_name || saved.condition?.name || saved.condition?.uuid, reverbUrl,
+        ...(ok ? {} : {error:"Draft exists but could not be fully verified; inspect before retrying"})});
     }
 
     const apiPath = "/listings/" + listingId;
