@@ -490,7 +490,7 @@ app.get("/", (req, res) => {
   res.json({
     ok: true,
     app: "warehouse-reverb-draft-app",
-    version: "2.4.3-draft-photo-replace",
+    version: "2.4.4-include-tech-photos",
     dryRun: DRY_RUN
   });
 });
@@ -695,9 +695,19 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
       return res.status(409).json({ok:false,error:"Only the exact existing Warehouse Reverb draft can be updated"});
     }
     const attachments = field("AIRTABLE_TECH_PHOTOS_FIELD", "Tech Photos");
-    const shootPhotos = (Array.isArray(attachments) ? attachments : []).filter(
-      attachment => attachment.url && /^_DSC\d{4}--[a-f0-9]{24}\.jpg$/i.test(attachment.filename || "")
+    const availablePhotos = (Array.isArray(attachments) ? attachments : []).filter(attachment => attachment.url);
+    const shootPhotos = availablePhotos.filter(
+      attachment => /^_DSC\d{4}--[a-f0-9]{24}\.jpg$/i.test(attachment.filename || "")
     );
+    const techPhotos = availablePhotos.filter(attachment => !shootPhotos.includes(attachment));
+    const allPhotos = [...shootPhotos, ...techPhotos];
+    const appendIds = req.body?.appendTechPhotoIds;
+    const appendOnly = Array.isArray(appendIds);
+    const selectedPhotos = appendOnly ? techPhotos.filter(photo => appendIds.includes(photo.id)) : allPhotos;
+    if (appendOnly && (!appendIds.length || new Set(appendIds).size !== appendIds.length ||
+        selectedPhotos.length !== appendIds.length || req.body.replaceExistingPhotoCount !== undefined)) {
+      return res.status(400).json({ok:false,error:"Provide exact existing tech attachment IDs to append"});
+    }
     const record = {
       sku, recordId,
       generatedListingTitle: field("AIRTABLE_TITLE_FIELD", "Generated Listing Title"),
@@ -712,11 +722,11 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
       model: field("AIRTABLE_MODEL_FIELD", "Model"),
       year: field("AIRTABLE_YEAR_FIELD", "Year"),
       color: field("AIRTABLE_FINISH_FIELD", "Color"),
-      photoAttachments: shootPhotos
+      photoAttachments: selectedPhotos
     };
     if (!record.make || !record.model || !record.generatedListingTitle || !record.listingDescriptionDraft ||
         !(Number(record.price) > 0) || !(Number(record.qtyOnHand) > 0) || !record.conditionRanking ||
-        !record.shippingProfile || !record.productType || !shootPhotos.length || shootPhotos.length > 25) {
+        !record.shippingProfile || !record.productType || !selectedPhotos.length || selectedPhotos.length > 25) {
       return res.status(409).json({ok:false,error:"The draft is missing required listing data or has an invalid photo count"});
     }
 
@@ -731,10 +741,13 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
       return res.status(409).json({ok:false,error:"Existing draft photo inventory is unavailable"});
     }
     const oldCount = current.photos.length;
-    if (oldCount && req.body?.replaceExistingPhotoCount !== oldCount) {
+    if (appendOnly && req.body?.expectedExistingPhotoCount !== oldCount) {
+      return res.status(409).json({ok:false,error:"Existing draft photo count changed",photoCount:oldCount});
+    }
+    if (!appendOnly && oldCount && req.body?.replaceExistingPhotoCount !== oldCount) {
       return res.status(409).json({ok:false,error:"Existing draft photos require an exact replacement count",photoCount:oldCount});
     }
-    if (oldCount + shootPhotos.length > 25) {
+    if (oldCount + selectedPhotos.length > 25) {
       return res.status(409).json({ok:false,error:"Cannot safely stage the complete replacement photo set within the Reverb limit"});
     }
 
@@ -752,6 +765,32 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
     const oldIds = oldCount ? await readImageIds() : [];
     if (oldIds.length !== oldCount) {
       return res.status(409).json({ok:false,error:"Existing image ID count does not match the draft"});
+    }
+
+    if (appendOnly) {
+      const urls = await prepareStaticImageUrls(req, record);
+      if (DRY_RUN) return res.json({ok:true,dryRun:true,sku,listingId,photoCount:oldCount+urls.length});
+      await reverbRequest(apiPath, {method:"PUT", body:JSON.stringify({photos:urls})});
+      let ids;
+      let saved;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        ids = await readImageIds();
+        const result = await reverbRequest(apiPath);
+        saved = result.listing || result;
+        if (ids.length === oldCount + urls.length && saved.photos?.length === ids.length) break;
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+      const state = saved.state?.slug || saved.state;
+      const ok = ids.length === oldCount + urls.length &&
+        oldIds.every((id,index) => ids[index] === id) &&
+        String(saved.id) === listingId && saved.sku === sku && state === "draft" &&
+        saved.photos?.length === ids.length;
+      return res.status(ok ? 200 : 502).json({
+        ok, sku, listingId, state, photoCount: saved.photos?.length,
+        expectedPhotos:oldCount+urls.length, appendedPhotos:urls.length,
+        reverbUrl:resultInfo(saved).reverbUrl,
+        ...(ok ? {} : {error:"Appended photos could not be verified; inspect the draft before retrying"})
+      });
     }
 
     const payload = await buildDraftPayload(req, record);
