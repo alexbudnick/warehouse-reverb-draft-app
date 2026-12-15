@@ -749,6 +749,13 @@ app.post("/jobs/warehouse-reverb/update-draft", requireSecret, async (req, res) 
       return res.status(409).json({ok:false,error:"Existing draft photo inventory is unavailable"});
     }
     const oldCount = current.photos.length;
+    if (req.body?.inspectPhotoOrder === true) {
+      const response = await reverbRequest(apiPath + "/images/");
+      const images = Array.isArray(response) ? response :
+        (response.images || response.photos || response._embedded?.images || response._embedded?.photos);
+      return res.json({ok:true,sku,listingId,state:current.state?.slug || current.state,
+        photoCount:oldCount,photos:current.photos,images});
+    }
     if (appendOnly && req.body?.expectedExistingPhotoCount !== oldCount) {
       return res.status(409).json({ok:false,error:"Existing draft photo count changed",photoCount:oldCount});
     }
